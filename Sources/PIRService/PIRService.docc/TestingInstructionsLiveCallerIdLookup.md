@@ -219,12 +219,10 @@ Copy the following to a file called `service-config.json`.
   "usecases": [
     {
       "fileStem": "block",
-      "shardCount": 1,
       "name": "net.example.lookup.block"
     },
     {
       "fileStem": "identity",
-      "shardCount": 1,
       "name": "net.example.lookup.identity"
     }
   ]
@@ -235,15 +233,9 @@ This configuration file has 3 sections.
 
 1. `users` - This is a mapping from user tiers to User Tokens that are allowed for that tier. The User tokens are
    already base64 encoded as they appear in the HTTP `Authorization` header.
-2. `usecases` - This is a list of usecases, where each usecase has the `fileStem`, `shardCount`, and `name`. When
-   loading the usecase, `PIRService` does something like:
-```swift
-self.shards = try (0..<shardCount).map { shardIndex in
-    let parameterPath = "\(fileStem)-\(shardIndex).params.txtpb"
-    let databasePath = "\(fileStem)-\(shardIndex).bin"
-    ...
-}
-```
+2. `usecases` - This is a list of usecases, where each usecase has the `fileStem` and `name`. When loading the usecase,
+   `PIRService` discovers shard files on disk by scanning consecutive pairs
+   `\(fileStem)-<n>.params.txtpb` and `\(fileStem)-<n>.bin` starting at `n = 0`.
 The `name` will be used by the device to identify the dataset. In this example, we assume that the bundle identifier of
 the on-device Live Caller ID Lookup Extension is `net.example.lookup`. Then the system will try to fetch the blocking
 information from `net.example.lookup.block` and the identity information from `net.example.lookup.identity`.

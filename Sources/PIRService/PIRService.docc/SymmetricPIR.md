@@ -43,7 +43,6 @@ Next, we have to instruct the service that this is a Symmetric PIR use-case and 
   "usecases": [
     {
       "fileStem": "url",
-      "shardCount": 1,
       "name": "com.example.apple-samplecode.SimpleURLFilter.url.filtering",
       "symmetricPirArguments": {
           "databaseEncryptionKeyFilePath": "spir-encryption-key.txt"

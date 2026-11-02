@@ -100,8 +100,7 @@ func buildApplication(
     usecaseStore: UsecaseStore = UsecaseStore(),
     prefilterStore: PrefilterStore = PrefilterStore(),
     privacyPassState: PrivacyPassState<UserAuthenticator>? = nil,
-    evaluationKeyStore: some PersistDriver = MemoryPersistDriver(),
-    performReloadConfiguration: (@Sendable () async throws -> Void)? = nil
+    evaluationKeyStore: some PersistDriver = MemoryPersistDriver()
 ) async throws -> some ApplicationProtocol
 {
     let router = Router(context: AppContext.self)
@@ -120,9 +119,6 @@ func buildApplication(
 
     pirServiceController.addRoutes(to: pirGroup)
 
-    let processDatabaseController = PIRProcessDatabaseController(
-        performReloadConfiguration: performReloadConfiguration)
-    processDatabaseController.addRoutes(to: router.group())
     let prefilterController = PrefilterController(store: prefilterStore)
     prefilterController.addRoutes(to: router.group())
 
@@ -130,4 +126,24 @@ func buildApplication(
     application.addServices(evaluationKeyStore)
 
     return application
+}
+
+/// DB 처리/리로드 같은 관리용 라우트만 가진 HTTP 서버.
+/// 인증이 없으므로 공개 서버와 분리해 loopback 주소에만 바인딩해서 사용한다.
+func buildAdminApplication(
+    configuration: ApplicationConfiguration,
+    performReloadConfiguration: (@Sendable () async throws -> Void)?
+) -> some ApplicationProtocol {
+    let router = Router(context: AppContext.self)
+    router.middlewares.add(LogRequestsMiddleware(.info, includeHeaders: .none))
+    router.middlewares.add(LogErrorsMiddleware())
+
+    let processDatabaseController = PIRProcessDatabaseController(
+        performReloadConfiguration: performReloadConfiguration)
+    processDatabaseController.addRoutes(to: router.group())
+
+    return Application(
+        router: router,
+        configuration: configuration,
+        logger: Logger(label: "PIRService.Admin"))
 }

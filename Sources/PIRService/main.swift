@@ -32,6 +32,14 @@ struct ServerCommand: AsyncParsableCommand {
     @Option(name: .customLong("http-port")) var httpPort: Int = 8080
     @Option(name: .customLong("tcp-port")) var tcpPort: Int = 9000
     @Option(
+        name: .customLong("admin-hostname"),
+        help: """
+        관리용 HTTP(/process-database, /reload-database)와 TCP(PROCESS/RELOAD)를 바인딩할 주소. \
+        인증이 없으므로 외부에 노출하지 않는다.
+        """)
+    var adminHostname: String = "127.0.0.1"
+    @Option(name: .customLong("admin-http-port")) var adminHttpPort: Int = 8081
+    @Option(
         name: .customLong("log-file"),
         help: """
         로그를 append할 파일 경로 (부모 디렉터리·파일이 없으면 생성, stderr에도 동일 출력). \
@@ -66,7 +74,9 @@ struct ServerCommand: AsyncParsableCommand {
             configuration: .init(address: .hostname(hostname, port: httpPort)),
             usecaseStore: usecaseStore,
             prefilterStore: prefilterStore,
-            privacyPassState: privacyPassState,
+            privacyPassState: privacyPassState)
+        let adminApp = buildAdminApplication(
+            configuration: .init(address: .hostname(adminHostname, port: adminHttpPort)),
             performReloadConfiguration: { try await reloadHolder.reloadService.reloadConfiguration() })
 
         let reloadService = ReloadService(
@@ -78,7 +88,7 @@ struct ServerCommand: AsyncParsableCommand {
         reloadHolder.reloadService = reloadService
 
         let tcpService = PIRProcessDatabaseTCPService(
-            host: hostname,
+            host: adminHostname,
             port: tcpPort,
             configFile: URL(fileURLWithPath: serviceConfigFile),
             logger: app.logger,
@@ -86,7 +96,8 @@ struct ServerCommand: AsyncParsableCommand {
 
         try await reloadService.reloadConfiguration()
 
-        let serviceGroup = ServiceGroup(configuration: .init(services: [app, reloadService, tcpService], logger: app.logger))
+        let serviceGroup = ServiceGroup(
+            configuration: .init(services: [app, adminApp, reloadService, tcpService], logger: app.logger))
         try await serviceGroup.run()
     }
 }

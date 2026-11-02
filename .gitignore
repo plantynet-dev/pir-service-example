@@ -10,3 +10,9 @@ xcuserdata/
 
 data/
 service-config.json
+data*/
+testing/
+log/
+logs/
+service-config*.json
+docs/

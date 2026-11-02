@@ -34,7 +34,7 @@ struct ServerCommand: AsyncParsableCommand {
     @Option(
         name: .customLong("admin-hostname"),
         help: """
-        관리용 HTTP(/reload-database)와 TCP(PROCESS/RELOAD)를 바인딩할 주소. \
+        관리용 HTTP(/reload-database)와 TCP(RELOAD)를 바인딩할 주소. \
         인증이 없으므로 외부에 노출하지 않는다.
         """)
     var adminHostname: String = "127.0.0.1"
@@ -90,7 +90,6 @@ struct ServerCommand: AsyncParsableCommand {
         let tcpService = PIRProcessDatabaseTCPService(
             host: adminHostname,
             port: tcpPort,
-            configFile: URL(fileURLWithPath: serviceConfigFile),
             logger: app.logger,
             performReloadConfiguration: { try await reloadHolder.reloadService.reloadConfiguration() })
 

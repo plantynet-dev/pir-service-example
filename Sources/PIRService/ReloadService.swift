@@ -88,12 +88,26 @@ extension ServerConfiguration {
     }
 }
 
+enum ReloadError: Error, LocalizedError {
+    /// 다른 리로드가 진행 중이라 요청을 거절함.
+    case alreadyInProgress
+
+    var errorDescription: String? {
+        switch self {
+        case .alreadyInProgress:
+            "reload already in progress"
+        }
+    }
+}
+
 actor ReloadService: Service {
     let configFile: URL
     let usecaseStore: UsecaseStore
     let prefilterStore: PrefilterStore
     let privacyPassState: PrivacyPassState<UserAuthenticator>
     let logger: Logger
+    /// 리로드는 DB 파일을 지우고 다시 만들기 때문에 동시에 하나만 실행한다.
+    private var isReloading = false
 
     init(
         configFile: URL,
@@ -118,6 +132,14 @@ actor ReloadService: Service {
     }
 
     func reloadConfiguration() async throws {
+        // actor 는 await 지점에서 재진입되므로, 첫 await 전에 플래그를 확인/설정해 동시 실행을 막는다.
+        guard !isReloading else {
+            logger.warning("Rejected reload request: another reload is in progress")
+            throw ReloadError.alreadyInProgress
+        }
+        isReloading = true
+        defer { isReloading = false }
+
         logger.info("Reloading configuration...")
         let configData = try Data(contentsOf: configFile)
         let config = try JSONDecoder().decode(ServerConfiguration.self, from: configData)

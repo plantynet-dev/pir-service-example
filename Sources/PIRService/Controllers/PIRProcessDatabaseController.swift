@@ -20,7 +20,11 @@ struct PIRProcessDatabaseController {
         guard let performReloadConfiguration else {
             throw HTTPError(.serviceUnavailable, message: "reload-database is not configured (tests / missing wiring)")
         }
-        try await performReloadConfiguration()
+        do {
+            try await performReloadConfiguration()
+        } catch ReloadError.alreadyInProgress {
+            throw HTTPError(.conflict, message: "reload already in progress")
+        }
         return .accepted
     }
 }

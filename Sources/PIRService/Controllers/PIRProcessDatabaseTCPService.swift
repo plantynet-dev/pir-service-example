@@ -7,7 +7,6 @@ import ServiceLifecycle
 struct PIRProcessDatabaseTCPService: Service {
     let host: String
     let port: Int
-    let configFile: URL
     let logger: Logger
     let performReloadConfiguration: @Sendable () async throws -> Void
 
@@ -21,7 +20,6 @@ struct PIRProcessDatabaseTCPService: Service {
             .childChannelInitializer { channel in
                 channel.pipeline.addHandler(
                     PIRProcessDatabaseTCPHandler(
-                        configFile: self.configFile,
                         logger: self.logger,
                         performReloadConfiguration: self.performReloadConfiguration))
             }

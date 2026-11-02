@@ -128,7 +128,7 @@ func buildApplication(
     return application
 }
 
-/// DB 처리/리로드 같은 관리용 라우트만 가진 HTTP 서버.
+/// 리로드 같은 관리용 라우트만 가진 HTTP 서버.
 /// 인증이 없으므로 공개 서버와 분리해 loopback 주소에만 바인딩해서 사용한다.
 func buildAdminApplication(
     configuration: ApplicationConfiguration,

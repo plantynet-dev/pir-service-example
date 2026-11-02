@@ -89,25 +89,37 @@ extension ServerConfiguration {
 }
 
 enum ReloadError: Error, LocalizedError {
-    /// 다른 리로드가 진행 중이라 요청을 거절함.
-    case alreadyInProgress
+    /// 다른 process/reload 작업이 진행 중이라 요청을 거절함.
+    case busy(runningOperation: String)
 
     var errorDescription: String? {
         switch self {
-        case .alreadyInProgress:
-            "reload already in progress"
+        case let .busy(runningOperation):
+            "\(runningOperation) already in progress"
         }
     }
 }
 
 actor ReloadService: Service {
+    /// usecase 하나에 대해 DB 생성/로드/prefilter 생성에 쓰는 경로들.
+    private struct UsecasePaths {
+        /// `InternalPIRProcessDatabase`용 `{fileStem}-config.json`.
+        let processConfigPath: String
+        /// PIR params/bin 이 있는 디렉터리. `nil`이면 현재 작업 디렉터리.
+        let dataDirectory: String?
+        /// 첫 shard 의 params. 없으면 아직 DB 가 생성되지 않은 것으로 본다.
+        let firstShardParametersPath: String
+        let prefilterSourceFile: String
+        let prefilterOutputFile: String
+    }
+
     let configFile: URL
     let usecaseStore: UsecaseStore
     let prefilterStore: PrefilterStore
     let privacyPassState: PrivacyPassState<UserAuthenticator>
     let logger: Logger
-    /// 리로드는 DB 파일을 지우고 다시 만들기 때문에 동시에 하나만 실행한다.
-    private var isReloading = false
+    /// process 는 DB 파일을 지우고 다시 만들고 reload 는 그 파일을 읽으므로, 두 작업을 합쳐 동시에 하나만 실행한다.
+    private var runningOperation: String?
 
     init(
         configFile: URL,
@@ -131,18 +143,71 @@ actor ReloadService: Service {
         }
     }
 
-    func reloadConfiguration() async throws {
-        // actor 는 await 지점에서 재진입되므로, 첫 await 전에 플래그를 확인/설정해 동시 실행을 막는다.
-        guard !isReloading else {
-            logger.warning("Rejected reload request: another reload is in progress")
-            throw ReloadError.alreadyInProgress
+    /// 모든 usecase 의 PIR DB 파일을 다시 생성한다. 메모리에 로드하지는 않으므로 반영하려면 이후 reload 가 필요하다.
+    func processDatabases() async throws {
+        try await exclusively("process") {
+            logger.info("Processing databases...")
+            let config = try loadServerConfiguration()
+            for usecase in config.usecases where (usecase.versionCount ?? 2) != 0 {
+                let paths = usecasePaths(for: usecase, config: config)
+                try await processDatabase(
+                    usecase: usecase,
+                    processDatabaseConfigPath: paths.processConfigPath,
+                    dataDirectory: paths.dataDirectory,
+                    logger: logger)
+            }
+            logger.info("Processing databases completed. Run reload to serve the new databases.")
         }
-        isReloading = true
-        defer { isReloading = false }
+    }
 
-        logger.info("Reloading configuration...")
+    /// 설정을 다시 읽고, 이미 생성된 PIR DB 파일을 메모리에 로드한다.
+    /// DB 파일이 아직 없는 usecase 만 이 과정에서 생성한다(최초 기동 등).
+    func reloadConfiguration() async throws {
+        try await exclusively("reload") {
+            try await performReload()
+        }
+    }
+
+    /// actor 는 await 지점에서 재진입되므로, 첫 await 전에 상태를 확인/설정해 동시 실행을 막는다.
+    private func exclusively(_ operation: String, _ body: () async throws -> Void) async throws {
+        if let runningOperation {
+            logger.warning("Rejected \(operation) request: \(runningOperation) is in progress")
+            throw ReloadError.busy(runningOperation: runningOperation)
+        }
+        runningOperation = operation
+        defer { runningOperation = nil }
+        try await body()
+    }
+
+    private func loadServerConfiguration() throws -> ServerConfiguration {
         let configData = try Data(contentsOf: configFile)
-        let config = try JSONDecoder().decode(ServerConfiguration.self, from: configData)
+        return try JSONDecoder().decode(ServerConfiguration.self, from: configData)
+    }
+
+    private func usecasePaths(for usecase: ServerConfiguration.Usecase, config: ServerConfiguration) -> UsecasePaths {
+        let firstShardParameters = "\(usecase.fileStem)-0.params.txtpb"
+        if let root = config.resolvedDataRootURL(relativeTo: configFile) {
+            return UsecasePaths(
+                processConfigPath: root.appendingPathComponent("\(usecase.fileStem)-config.json").path,
+                dataDirectory: root.path,
+                firstShardParametersPath: root.appendingPathComponent(firstShardParameters).path,
+                prefilterSourceFile: root.appendingPathComponent("\(usecase.fileStem).txtpb").path,
+                prefilterOutputFile: root.appendingPathComponent("\(usecase.fileStem)-prefilter.json").path)
+        }
+        return UsecasePaths(
+            processConfigPath: config
+                .defaultProcessConfigDataDirectoryURL(relativeTo: configFile)
+                .appendingPathComponent("\(usecase.fileStem)-config.json")
+                .path,
+            dataDirectory: nil,
+            firstShardParametersPath: firstShardParameters,
+            prefilterSourceFile: "\(usecase.fileStem).txtpb",
+            prefilterOutputFile: "\(usecase.fileStem)-prefilter.json")
+    }
+
+    private func performReload() async throws {
+        logger.info("Reloading configuration...")
+        let config = try loadServerConfiguration()
 
         var allowedUsers: [String: UserTier] = [:]
         for userGroup in config.users {
@@ -170,31 +235,19 @@ actor ReloadService: Service {
                 try await usecaseStore.set(name: usecase.name, usecase: nil, versionCount: versionCount)
                 continue
             }
-            let dataRoot = config.resolvedDataRootURL(relativeTo: configFile)
-            let derivedProcessConfigPath: String
-            let sourceFile: String
-            let outputFile: String
-            let pirDataDirectory: String?
+            let paths = usecasePaths(for: usecase, config: config)
+            let sourceFile = paths.prefilterSourceFile
+            let outputFile = paths.prefilterOutputFile
 
-            if let root = dataRoot {
-                derivedProcessConfigPath = root.appendingPathComponent("\(usecase.fileStem)-config.json").path
-                sourceFile = root.appendingPathComponent("\(usecase.fileStem).txtpb").path
-                outputFile = root.appendingPathComponent("\(usecase.fileStem)-prefilter.json").path
-                pirDataDirectory = root.path
-            } else {
-                derivedProcessConfigPath = config
-                    .defaultProcessConfigDataDirectoryURL(relativeTo: configFile)
-                    .appendingPathComponent("\(usecase.fileStem)-config.json")
-                    .path
-                sourceFile = "\(usecase.fileStem).txtpb"
-                outputFile = "\(usecase.fileStem)-prefilter.json"
-                pirDataDirectory = nil
+            // 생성은 process 에서 하고 reload 는 로드만 한다. 아직 DB 가 없을 때만 여기서 생성한다.
+            let needsProcessing = !FileManager.default.fileExists(atPath: paths.firstShardParametersPath)
+            if needsProcessing {
+                logger.info("PIR database for \(usecase.name) not found, processing before load")
             }
-
             let loaded = try await loadUsecase(
                 usecase: usecase,
-                processDatabaseConfigPath: derivedProcessConfigPath,
-                dataDirectory: pirDataDirectory,
+                processDatabaseConfigPath: needsProcessing ? paths.processConfigPath : nil,
+                dataDirectory: paths.dataDirectory,
                 logger: logger)
             try await usecaseStore.set(name: usecase.name, usecase: loaded, versionCount: versionCount)
 

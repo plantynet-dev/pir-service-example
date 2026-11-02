@@ -2,25 +2,29 @@ import Foundation
 import Logging
 import NIO
 
-/// TCP 기반으로 리로드 요청을 받는 핸들러입니다.
-/// HTTP `POST /reload-database`와 같은 `ReloadService.reloadConfiguration()`을 호출합니다.
+/// TCP 기반으로 DB 생성/리로드 요청을 받는 핸들러입니다.
+/// HTTP `POST /process-database`, `POST /reload-database`와 같은 `ReloadService` 메서드를 호출합니다.
 ///
 /// - 텍스트 프로토콜:
-///   - `RELOAD`: `ReloadService.reloadConfiguration()` 직접 호출 (DB 재생성 포함)
+///   - `PROCESS`: `ReloadService.processDatabases()` 호출 (DB 파일 재생성, 메모리 반영 안 함)
+///   - `RELOAD`: `ReloadService.reloadConfiguration()` 호출 (생성된 DB 로드)
 ///   - 성공 시: `"OK\n"`, 실패 시: `"ERROR: ...\n"`
-///   - 다른 리로드가 진행 중이면 `"ERROR: reload already in progress\n"`
+///   - 다른 작업이 진행 중이면 `"ERROR: process already in progress\n"` 등
 final class PIRProcessDatabaseTCPHandler: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = ByteBuffer
     typealias OutboundOut = ByteBuffer
 
     let logger: Logger
+    private let performProcessDatabases: @Sendable () async throws -> Void
     private let performReloadConfiguration: @Sendable () async throws -> Void
 
     init(
         logger: Logger,
+        performProcessDatabases: @escaping @Sendable () async throws -> Void,
         performReloadConfiguration: @escaping @Sendable () async throws -> Void
     ) {
         self.logger = logger
+        self.performProcessDatabases = performProcessDatabases
         self.performReloadConfiguration = performReloadConfiguration
     }
 
@@ -43,8 +47,11 @@ final class PIRProcessDatabaseTCPHandler: ChannelInboundHandler, @unchecked Send
         let allocator = channel.allocator
         loop.makeFutureWithTask {
             self.logger.info("PIRProcessDatabaseTCPHandler task started", metadata: ["payload": "\(received)"])
-            // DB 재생성은 reload 과정에서 함께 수행되므로 별도 PROCESS 명령은 두지 않는다.
-            if received == "RELOAD" {
+            if received == "PROCESS" {
+                self.logger.info("PIRProcessDatabaseTCPHandler PROCESS: calling processDatabases()")
+                try await self.performProcessDatabases()
+                self.logger.info("PIRProcessDatabaseTCPHandler PROCESS: processDatabases() finished")
+            } else if received == "RELOAD" {
                 self.logger.info("PIRProcessDatabaseTCPHandler RELOAD: calling reloadConfiguration()")
                 try await self.performReloadConfiguration()
                 self.logger.info("PIRProcessDatabaseTCPHandler RELOAD: reloadConfiguration() finished")
@@ -74,7 +81,7 @@ enum PIRProcessDatabaseTCPError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .invalidCommand(command):
-            "unknown command '\(command)' (supported: RELOAD)"
+            "unknown command '\(command)' (supported: PROCESS, RELOAD)"
         }
     }
 }

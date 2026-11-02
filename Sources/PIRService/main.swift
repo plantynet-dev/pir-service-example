@@ -34,7 +34,7 @@ struct ServerCommand: AsyncParsableCommand {
     @Option(
         name: .customLong("admin-hostname"),
         help: """
-        관리용 HTTP(/reload-database)와 TCP(RELOAD)를 바인딩할 주소. \
+        관리용 HTTP(/process-database, /reload-database)와 TCP(PROCESS/RELOAD)를 바인딩할 주소. \
         인증이 없으므로 외부에 노출하지 않는다.
         """)
     var adminHostname: String = "127.0.0.1"
@@ -77,6 +77,7 @@ struct ServerCommand: AsyncParsableCommand {
             privacyPassState: privacyPassState)
         let adminApp = buildAdminApplication(
             configuration: .init(address: .hostname(adminHostname, port: adminHttpPort)),
+            performProcessDatabases: { try await reloadHolder.reloadService.processDatabases() },
             performReloadConfiguration: { try await reloadHolder.reloadService.reloadConfiguration() })
 
         let reloadService = ReloadService(
@@ -91,6 +92,7 @@ struct ServerCommand: AsyncParsableCommand {
             host: adminHostname,
             port: tcpPort,
             logger: app.logger,
+            performProcessDatabases: { try await reloadHolder.reloadService.processDatabases() },
             performReloadConfiguration: { try await reloadHolder.reloadService.reloadConfiguration() })
 
         try await reloadService.reloadConfiguration()

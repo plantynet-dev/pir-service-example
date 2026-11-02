@@ -8,6 +8,7 @@ struct PIRProcessDatabaseTCPService: Service {
     let host: String
     let port: Int
     let logger: Logger
+    let performProcessDatabases: @Sendable () async throws -> Void
     let performReloadConfiguration: @Sendable () async throws -> Void
 
     func run() async throws {
@@ -21,6 +22,7 @@ struct PIRProcessDatabaseTCPService: Service {
                 channel.pipeline.addHandler(
                     PIRProcessDatabaseTCPHandler(
                         logger: self.logger,
+                        performProcessDatabases: self.performProcessDatabases,
                         performReloadConfiguration: self.performReloadConfiguration))
             }
             // 자식 채널 옵션

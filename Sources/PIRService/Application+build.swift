@@ -52,9 +52,32 @@ struct AppContext: IdentifiedRequestContext, AuthenticatedRequestContext, Platfo
     }
 }
 
+/// usecase 의 PIR DB 파일(`{fileStem}-<n>.bin`, `.params.txtpb`)을 다시 생성한다. 메모리에 로드하지는 않는다.
+func processDatabase(
+    usecase: ServerConfiguration.Usecase,
+    processDatabaseConfigPath: String,
+    dataDirectory: String? = nil,
+    logger: Logger? = nil
+) async throws {
+    let log = logger ?? Logger(label: "PIRService.processDatabase")
+    log.info("Running InternalPIRProcessDatabase with \(processDatabaseConfigPath)")
+    let pathResolutionBase: String
+    if let dir = dataDirectory, !dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        pathResolutionBase = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.path
+    } else {
+        pathResolutionBase = URL(fileURLWithPath: processDatabaseConfigPath).deletingLastPathComponent()
+            .standardizedFileURL.path
+    }
+    try await InternalPIRProcessDatabase.run(
+        configFilePath: processDatabaseConfigPath,
+        outputFileStem: usecase.fileStem,
+        parallel: true,
+        relativePathBaseDirectory: pathResolutionBase)
+}
+
 /// - Parameters:
 ///   - processDatabaseConfigPath: `InternalPIRProcessDatabase`용 JSON 경로. 지정되면
-///     기존 params 유무와 관계없이 항상 `InternalPIRProcessDatabase.run`을 호출합니다.
+///     기존 params 유무와 관계없이 DB 를 먼저 다시 생성한 뒤 로드합니다. `nil`이면 기존 파일만 로드합니다.
 func loadUsecase(
     usecase: ServerConfiguration.Usecase,
     processDatabaseConfigPath: String?,
@@ -62,20 +85,11 @@ func loadUsecase(
     logger: Logger? = nil
 ) async throws -> Usecase {
     if let processDatabaseConfigPath {
-        let log = logger ?? Logger(label: "PIRService.loadUsecase")
-        log.info("Running InternalPIRProcessDatabase with \(processDatabaseConfigPath)")
-        let pathResolutionBase: String
-        if let dir = dataDirectory, !dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            pathResolutionBase = URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.path
-        } else {
-            pathResolutionBase = URL(fileURLWithPath: processDatabaseConfigPath).deletingLastPathComponent()
-                .standardizedFileURL.path
-        }
-        try await InternalPIRProcessDatabase.run(
-            configFilePath: processDatabaseConfigPath,
-            outputFileStem: usecase.fileStem,
-            parallel: true,
-            relativePathBaseDirectory: pathResolutionBase)
+        try await processDatabase(
+            usecase: usecase,
+            processDatabaseConfigPath: processDatabaseConfigPath,
+            dataDirectory: dataDirectory,
+            logger: logger)
     } else {
         let baseParamsPath: String
         if let dir = dataDirectory, !dir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -128,10 +142,11 @@ func buildApplication(
     return application
 }
 
-/// 리로드 같은 관리용 라우트만 가진 HTTP 서버.
+/// DB 생성/리로드 같은 관리용 라우트만 가진 HTTP 서버.
 /// 인증이 없으므로 공개 서버와 분리해 loopback 주소에만 바인딩해서 사용한다.
 func buildAdminApplication(
     configuration: ApplicationConfiguration,
+    performProcessDatabases: (@Sendable () async throws -> Void)?,
     performReloadConfiguration: (@Sendable () async throws -> Void)?
 ) -> some ApplicationProtocol {
     let router = Router(context: AppContext.self)
@@ -139,6 +154,7 @@ func buildAdminApplication(
     router.middlewares.add(LogErrorsMiddleware())
 
     let processDatabaseController = PIRProcessDatabaseController(
+        performProcessDatabases: performProcessDatabases,
         performReloadConfiguration: performReloadConfiguration)
     processDatabaseController.addRoutes(to: router.group())
 

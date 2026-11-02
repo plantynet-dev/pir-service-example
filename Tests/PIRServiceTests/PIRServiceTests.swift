@@ -18,6 +18,7 @@ import Hummingbird
 @testable import PIRService
 @testable import PIRServiceTesting
 import PrivateInformationRetrieval
+import PrivateInformationRetrievalProtobuf
 import Testing
 import Util
 
@@ -33,6 +34,18 @@ struct PIRServiceTests {
             let result = try await pirClient.request(keyword: "23")
             #expect(result == "23")
         }
+    }
+
+    @Test
+    func invalidShardIndexIsRejected() async throws {
+        let usecase = ExampleUsecase.hundred
+        let request = Apple_SwiftHomomorphicEncryption_Api_Pir_V1_Request.with { request in
+            request.pirRequest.shardIndex = 1000
+        }
+        let error = await #expect(throws: HTTPError.self) {
+            try await usecase.process(request: request, evaluationKey: .init())
+        }
+        #expect(error?.status == .badRequest)
     }
 
     @Test

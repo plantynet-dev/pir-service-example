@@ -151,6 +151,12 @@ struct PirUsecase<PirScheme: IndexPirServer>: Usecase {
         guard !pirRequest.hasShardID else {
             throw HTTPError(.notImplemented, message: "overloading shard index with ShardID is not supported")
         }
+        // 클라이언트 입력이므로 범위를 검사한다. 범위를 벗어나면 배열 접근이 trap 되어 프로세스가 종료된다.
+        guard pirRequest.shardIndex < shards.count else {
+            throw HTTPError(
+                .badRequest,
+                message: "Invalid shard index \(pirRequest.shardIndex), shard count is \(shards.count)")
+        }
         let shard = shards[Int(pirRequest.shardIndex)]
         let query: KeywordPirServer<PirScheme>.Query = try pirRequest.query.native(context: context)
         let evaluationKey: EvaluationKey<Scheme> = try evaluationKey.evaluationKey.native(context: context)

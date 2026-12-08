@@ -297,6 +297,9 @@ enum InternalPIRProcessDatabase {
     /// - Parameter outputFileStem: 지정 시 JSON의 출력 파일명 stem을 이 값으로 맞춥니다(예: `url-` → `{fileStem}-`).
     /// - Parameter relativePathBaseDirectory: JSON 안의 상대 경로를 이 디렉터리 기준으로 절대 경로로 만든다.
     ///   `nil`이면 설정 JSON 파일이 있는 디렉터리(`…/stem-config.json`의 부모)를 쓴다.
+    ///
+    /// 기존 산출물은 건드리지 않고 임시 디렉터리에 새 DB 를 만든 뒤, 검증이 끝나면 한꺼번에 교체한다.
+    /// 생성/검증/교체 중 어디서 실패해도 기존 산출물은 그대로 남는다.
     static func run(
         configFilePath: String,
         outputFileStem: String? = nil,
@@ -304,116 +307,89 @@ enum InternalPIRProcessDatabase {
         relativePathBaseDirectory: String? = nil
     ) async throws {
         do {
-            let configURL = URL(fileURLWithPath: configFilePath)
-            let configData = try Data(contentsOf: configURL)
-            var config = try JSONDecoder().decode(Arguments.self, from: configData)
-            if let stem = outputFileStem {
-                config = Arguments(
-                    inputDatabase: config.inputDatabase,
-                    outputDatabase: rewriteShardPathForFileStem(config.outputDatabase, fileStem: stem),
-                    outputPirParameters: rewriteShardPathForFileStem(config.outputPirParameters, fileStem: stem),
-                    rlweParameters: config.rlweParameters,
-                    outputEvaluationKeyConfig: config.outputEvaluationKeyConfig,
-                    sharding: config.sharding,
-                    shardingFunction: config.shardingFunction,
-                    cuckooTableArguments: config.cuckooTableArguments,
-                    algorithm: config.algorithm,
-                    keyCompression: config.keyCompression,
-                    useMaxSerializedBucketSize: config.useMaxSerializedBucketSize,
-                    symmetricPirArguments: config.symmetricPirArguments,
-                    trialsPerShard: config.trialsPerShard)
-            }
-            let pathBase: URL
-            if let override = relativePathBaseDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !override.isEmpty
-            {
-                pathBase = URL(fileURLWithPath: override, isDirectory: true).standardizedFileURL
-            } else {
-                pathBase = configURL.deletingLastPathComponent()
-            }
-            config = argumentsWithPathsResolved(config, relativeTo: pathBase)
+            let config = try resolvedArguments(
+                configFilePath: configFilePath,
+                outputFileStem: outputFileStem,
+                relativePathBaseDirectory: relativePathBaseDirectory)
+            let outputs = OutputFiles(config: config)
+            try outputs.recoverInterruptedSwap()
+            try outputs.removeLeftoverStagingDirectories()
+
+            let stagingDirectory = try outputs.createStagingDirectory()
+            defer { try? FileManager.default.removeItem(atPath: stagingDirectory) }
+
+            let stagedConfig = outputs.staged(config, in: stagingDirectory)
+            let shardCount: Int
             if config.rlweParameters.supportsScalar(UInt32.self) {
-                try await process(config: config, scheme: Bfv<UInt32>.self, parallel: parallel)
+                shardCount = try await process(config: stagedConfig, scheme: Bfv<UInt32>.self, parallel: parallel)
             } else {
-                try await process(config: config, scheme: Bfv<UInt64>.self, parallel: parallel)
+                shardCount = try await process(config: stagedConfig, scheme: Bfv<UInt64>.self, parallel: parallel)
             }
+            let moves = try outputs.validatedMoves(fromStagingDirectory: stagingDirectory, expectedShardCount: shardCount)
+            try outputs.swap(in: moves)
+            logger.info("Replaced PIR outputs with \(shardCount) newly processed shard(s)")
         } catch {
             logger.error("Failed in InternalPIRProcessDatabase.run", metadata: [
-            "path": "\(configFilePath)",
-            "error": "\(error)"
-        ])
-        throw error
+                "path": "\(configFilePath)",
+                "error": "\(error)",
+            ])
+            throw error
         }
     }
 
-    /// `process`가 출력을 쓰기 전에 기존 산출물을 지운다. 샤드 수가 줄었을 때 남는 오래된 샤드 파일도 제거한다.
-    private static func removeStaleOutputsBeforeProcessing(config: Arguments) throws {
-        let fm = FileManager.default
-        var removedShardIDs = Set<String>()
-
-        func removeIfExists(_ path: String) throws -> Bool {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return false }
-            guard !isDir.boolValue else { return false }
-            try fm.removeItem(atPath: path)
-            return true
-        }
-
-        if !config.outputDatabase.contains("SHARD_ID") {
-            let removedDb = try removeIfExists(config.outputDatabase)
-            let removedParams = try removeIfExists(config.outputPirParameters)
-            if let path = config.outputEvaluationKeyConfig {
-                _ = try removeIfExists(path)
-            }
-            let shardCount = (removedDb || removedParams) ? 1 : 0
-            logger.info("Removed stale PIR outputs for \(shardCount) shard(s) before processing")
-            return
-        }
-
-        removedShardIDs.formUnion(try removeShardPatternFiles(templatePath: config.outputDatabase, fileManager: fm))
-        removedShardIDs.formUnion(try removeShardPatternFiles(templatePath: config.outputPirParameters, fileManager: fm))
-        if let path = config.outputEvaluationKeyConfig {
-            _ = try removeIfExists(path)
-        }
-
-        logger.info("Removed stale PIR outputs for \(removedShardIDs.count) shard(s) before processing")
+    /// 산출물 교체 도중 프로세스가 종료되어 남은 백업이 있으면 복구한다. DB 를 로드하기 전에 호출한다.
+    static func recoverInterruptedOutputs(
+        configFilePath: String,
+        outputFileStem: String? = nil,
+        relativePathBaseDirectory: String? = nil) throws
+    {
+        let config = try resolvedArguments(
+            configFilePath: configFilePath,
+            outputFileStem: outputFileStem,
+            relativePathBaseDirectory: relativePathBaseDirectory)
+        try OutputFiles(config: config).recoverInterruptedSwap()
     }
 
-    /// `…/stem-SHARD_ID.suffix` 형태일 때 같은 디렉터리의 `stem-*` + 동일 접미 파일을 모두 삭제한다. 삭제한 파일의 샤드 ID 집합을 반환한다.
-    private static func removeShardPatternFiles(templatePath: String, fileManager: FileManager) throws -> Set<String> {
-        let ns = templatePath as NSString
-        let last = ns.lastPathComponent
-        guard let range = last.range(of: "SHARD_ID") else { return [] }
-        let prefix = String(last[..<range.lowerBound])
-        let suffix = String(last[range.upperBound...])
-        guard !prefix.isEmpty else {
-            logger.warning("Skipping shard output cleanup: empty prefix before SHARD_ID in \(templatePath)")
-            return []
+    private static func resolvedArguments(
+        configFilePath: String,
+        outputFileStem: String?,
+        relativePathBaseDirectory: String?) throws -> Arguments
+    {
+        let configURL = URL(fileURLWithPath: configFilePath)
+        let configData = try Data(contentsOf: configURL)
+        var config = try JSONDecoder().decode(Arguments.self, from: configData)
+        if let stem = outputFileStem {
+            config = Arguments(
+                inputDatabase: config.inputDatabase,
+                outputDatabase: rewriteShardPathForFileStem(config.outputDatabase, fileStem: stem),
+                outputPirParameters: rewriteShardPathForFileStem(config.outputPirParameters, fileStem: stem),
+                rlweParameters: config.rlweParameters,
+                outputEvaluationKeyConfig: config.outputEvaluationKeyConfig,
+                sharding: config.sharding,
+                shardingFunction: config.shardingFunction,
+                cuckooTableArguments: config.cuckooTableArguments,
+                algorithm: config.algorithm,
+                keyCompression: config.keyCompression,
+                useMaxSerializedBucketSize: config.useMaxSerializedBucketSize,
+                symmetricPirArguments: config.symmetricPirArguments,
+                trialsPerShard: config.trialsPerShard)
         }
-        let parent = ns.deletingLastPathComponent
-        guard fileManager.fileExists(atPath: parent) else { return [] }
-        let names = try fileManager.contentsOfDirectory(atPath: parent)
-        var shardIDs = Set<String>()
-        for name in names where name.hasPrefix(prefix) && name.hasSuffix(suffix)
-            && name.count > prefix.count + suffix.count
+        let pathBase: URL
+        if let override = relativePathBaseDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty
         {
-            let full = (parent as NSString).appendingPathComponent(name)
-            var isDir: ObjCBool = false
-            guard fileManager.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
-            let shardID = String(name.dropFirst(prefix.count).dropLast(suffix.count))
-            guard !shardID.isEmpty else { continue }
-            try fileManager.removeItem(atPath: full)
-            shardIDs.insert(shardID)
+            pathBase = URL(fileURLWithPath: override, isDirectory: true).standardizedFileURL
+        } else {
+            pathBase = configURL.deletingLastPathComponent()
         }
-        return shardIDs
+        return argumentsWithPathsResolved(config, relativeTo: pathBase)
     }
 
     private static func process<Scheme: HeScheme>(
         config: Arguments,
         scheme: Scheme.Type,
-        parallel: Bool) async throws
+        parallel: Bool) async throws -> Int
     {
-        try removeStaleOutputsBeforeProcessing(config: config)
         let database: [KeywordValuePair] =
             try Apple_SwiftHomomorphicEncryption_Pir_V1_KeywordDatabase(from: config.inputDatabase).native()
 
@@ -484,6 +460,7 @@ enum InternalPIRProcessDatabase {
             try protoEvaluationKeyConfig.save(to: evaluationKeyConfigFile)
             logger.info("Saved evaluation key configuration to \(evaluationKeyConfigFile)")
         }
+        return shards.count
     }
 
     private static func processShard<Scheme: HeScheme>(

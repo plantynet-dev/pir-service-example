@@ -251,6 +251,12 @@ actor ReloadService: Service {
                 logger: logger)
             try await usecaseStore.set(name: usecase.name, usecase: loaded, versionCount: versionCount)
 
+            // Live Caller ID 처럼 입력이 .binpb 인 usecase 는 prefilter 원본(.txtpb)이 없으므로 건너뛴다.
+            guard FileManager.default.fileExists(atPath: sourceFile) else {
+                logger.warning("Skipped URL prefilter for \(usecase.name): \(sourceFile) not found")
+                continue
+            }
+
             logger.info("Generating URL prefilter from \(sourceFile)")
             let urls = try loadPrefilterURLs(from: sourceFile)
             if !urls.isEmpty {

@@ -1,3 +1,4 @@
+import BloomFilterCore
 import Foundation
 import Logging
 
@@ -41,14 +42,21 @@ extension InternalPIRProcessDatabase {
         let databaseTemplate: String
         let parametersTemplate: String
         let evaluationKeyConfig: String?
+        /// prefilter 를 쓰지 않는 usecase 이면 `nil`.
+        let prefilter: PrefilterFiles?
 
         private let fileManager = FileManager.default
         private let logger = Logger(label: "PIRProcessDatabase")
 
-        init(config: Arguments) {
+        init(config: Arguments, prefilterFileStem: String? = nil) {
             self.databaseTemplate = config.outputDatabase
             self.parametersTemplate = config.outputPirParameters
             self.evaluationKeyConfig = config.outputEvaluationKeyConfig
+            self.prefilter = prefilterFileStem.map {
+                PrefilterFiles(
+                    directory: (config.outputDatabase as NSString).deletingLastPathComponent,
+                    fileStem: $0)
+            }
         }
 
         /// 임시/백업 디렉터리를 만드는 위치. rename 이 원자적이도록 산출물과 같은 디렉터리를 쓴다.
@@ -95,7 +103,91 @@ extension InternalPIRProcessDatabase {
                 keyCompression: config.keyCompression,
                 useMaxSerializedBucketSize: config.useMaxSerializedBucketSize,
                 symmetricPirArguments: config.symmetricPirArguments,
-                trialsPerShard: config.trialsPerShard)
+                trialsPerShard: config.trialsPerShard,
+                decryptionKeyFile: config.decryptionKeyFile)
+        }
+
+        func stagedPrefilter(in stagingDirectory: String) -> PrefilterFiles? {
+            prefilter.map { prefilter in
+                PrefilterFiles(metadataPath: (stagingDirectory as NSString)
+                    .appendingPathComponent((prefilter.metadataPath as NSString).lastPathComponent))
+            }
+        }
+
+        // MARK: prefilter 버전
+
+        func nextPrefilterVersion(generatedAt: Date) throws -> String {
+            let calendar = Calendar(identifier: .gregorian)
+            let startOfDay = calendar.startOfDay(for: generatedAt)
+            guard
+                let nextDay = calendar.date(byAdding: .day, value: 1, to: startOfDay)
+            else {
+                return "bf-\(dayString(from: generatedAt))-1"
+            }
+
+            let versionPrefix = "bf-\(dayString(from: generatedAt))-"
+            let jsonFiles = try FileManager.default.contentsOfDirectory(
+                at: URL(fileURLWithPath: workDirectory, isDirectory: true),
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+            var todayCount = 0
+            var maxTodaySequence: Int?
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .custom { dec in
+                let container = try dec.singleValueContainer()
+                let value = try container.decode(String.self)
+                if let date = Self.seoulDateFormatter().date(from: value) {
+                    return date
+                }
+                if let date = ISO8601DateFormatter().date(from: value) {
+                    return date
+                }
+                throw DecodingError.dataCorruptedError(
+                    in: container,
+                    debugDescription: "Invalid date format for generatedAt: \(value)")
+            }
+
+            for fileURL in jsonFiles where fileURL.pathExtension == "json" && fileURL.lastPathComponent.hasSuffix("-prefilter.json") {
+                guard let data = try? Data(contentsOf: fileURL) else { continue }
+                guard let metadata = try? decoder.decode(BloomFilterSplitMetadata.self, from: data) else { continue }
+                let createdAt = metadata.generatedAt
+                guard createdAt >= startOfDay && createdAt < nextDay else { continue }
+                todayCount += 1
+                if
+                    let version = metadata.version,
+                    version.hasPrefix(versionPrefix),
+                    let sequence = Int(version.dropFirst(versionPrefix.count))
+                {
+                    maxTodaySequence = max(maxTodaySequence ?? 0, sequence)
+                }
+            }
+            if let last = maxTodaySequence {
+                return "\(versionPrefix)\(last + 1)"
+            }
+            if todayCount > 0 {
+                // 기존 같은 날짜 파일은 있으나 version 필드가 없던 이전 포맷이면 개수 기준으로 이어간다.
+                return "\(versionPrefix)\(todayCount + 1)"
+            }
+            return "\(versionPrefix)1"
+        }
+
+        private func dayString(from date: Date) -> String {
+            let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd"
+            return formatter.string(from: date)
+        }
+
+        private static func seoulDateFormatter() -> DateFormatter {
+            let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
+            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+            return formatter
         }
 
         // MARK: 검증
@@ -144,6 +236,13 @@ extension InternalPIRProcessDatabase {
                     throw OutputFilesError(message: "Processed output is missing: \(path)")
                 }
                 moves.append((path, evaluationKeyConfig))
+            }
+            for output in prefilter?.paths ?? [] {
+                let path = staged(output)
+                guard fileManager.fileExists(atPath: path) else {
+                    throw OutputFilesError(message: "Processed output is missing: \(path)")
+                }
+                moves.append((path, output))
             }
             return moves
         }
@@ -248,6 +347,7 @@ extension InternalPIRProcessDatabase {
             if let evaluationKeyConfig, fileManager.fileExists(atPath: evaluationKeyConfig) {
                 paths.append(evaluationKeyConfig)
             }
+            paths += (prefilter?.paths ?? []).filter { fileManager.fileExists(atPath: $0) }
             return paths
         }
 

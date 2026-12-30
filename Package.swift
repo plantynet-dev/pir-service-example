@@ -27,7 +27,6 @@ let package = Package(
     products: [
         .executable(name: "PIRService", targets: ["PIRService"]),
         .executable(name: "ConstructDatabase", targets: ["ConstructDatabase"]),
-        .executable(name: "DecryptKeywordDatabase", targets: ["DecryptKeywordDatabase"]),
         .library(name: "PrivacyPass", targets: ["PrivacyPass"]),
         .library(name: "PIRServiceTesting", targets: ["PIRServiceTesting"]),
     ],
@@ -57,6 +56,7 @@ let package = Package(
                 "PrivacyPass", "Util",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
                 .product(name: "HomomorphicEncryptionProtobuf", package: "swift-homomorphic-encryption"),
                 .product(name: "Logging", package: "swift-log"),
                 .product(name: "Hummingbird", package: "hummingbird"),
@@ -75,8 +75,11 @@ let package = Package(
         .testTarget(
             name: "PIRServiceTests",
             dependencies: [
+                "BloomFilterCore",
                 "PIRService",
                 "PIRServiceTesting",
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
             ],
             swiftSettings: swiftSettings),
@@ -88,14 +91,6 @@ let package = Package(
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
             ],
             exclude: ["protobuf"],
-            swiftSettings: swiftSettings),
-        .executableTarget(
-            name: "DecryptKeywordDatabase",
-            dependencies: [
-                .product(name: "ArgumentParser", package: "swift-argument-parser"),
-                .product(name: "Crypto", package: "swift-crypto"),
-                .product(name: "_CryptoExtras", package: "swift-crypto"),
-            ],
             swiftSettings: swiftSettings),
         .target(
             name: "PrivacyPass",

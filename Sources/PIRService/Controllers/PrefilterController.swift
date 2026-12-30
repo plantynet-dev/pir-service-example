@@ -26,17 +26,10 @@ struct PrefilterController {
                 body: ResponseBody(byteBuffer: ByteBuffer(string: "Prefilter metadata not found for usecase '\(usecase)'")))
         }
 
-        let outputURL = URL(fileURLWithPath: snapshot.outputFile)
-        guard FileManager.default.fileExists(atPath: outputURL.path) else {
-            return Response(
-                status: .notFound,
-                body: ResponseBody(byteBuffer: ByteBuffer(string: "Prefilter JSON not found for usecase '\(usecase)'")))
-        }
-        let data = try Data(contentsOf: outputURL)
         return Response(
             status: .ok,
             headers: [.contentType: "application/json"],
-            body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
+            body: ResponseBody(byteBuffer: ByteBuffer(bytes: snapshot.metadata)))
     }
 
     @Sendable
@@ -55,18 +48,10 @@ struct PrefilterController {
                 body: ResponseBody(byteBuffer: ByteBuffer(string: "Prefilter metadata not found for usecase '\(usecase)'")))
         }
 
-        let outputURL = URL(fileURLWithPath: snapshot.outputFile)
-        let datURL = outputURL.deletingPathExtension().appendingPathExtension("dat")
-        guard FileManager.default.fileExists(atPath: datURL.path) else {
-            return Response(
-                status: .notFound,
-                body: ResponseBody(byteBuffer: ByteBuffer(string: "Prefilter data file not found for usecase '\(usecase)'")))
-        }
-        let data = try Data(contentsOf: datURL)
         return Response(
             status: .ok,
             headers: [.contentType: "application/octet-stream"],
-            body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
+            body: ResponseBody(byteBuffer: ByteBuffer(bytes: snapshot.data)))
     }
 
     private func extractUsecase(from request: Request) -> String? {

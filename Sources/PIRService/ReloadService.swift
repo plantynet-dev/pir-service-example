@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import BloomFilterCore
 import Foundation
 import Logging
 import PrivateInformationRetrieval
@@ -101,7 +100,7 @@ enum ReloadError: Error, LocalizedError {
 }
 
 actor ReloadService: Service {
-    /// usecase 하나에 대해 DB 생성/로드/prefilter 생성에 쓰는 경로들.
+    /// usecase 하나에 대해 DB 생성/로드에 쓰는 경로들.
     private struct UsecasePaths {
         /// `InternalPIRProcessDatabase`용 `{fileStem}-config.json`.
         let processConfigPath: String
@@ -109,8 +108,7 @@ actor ReloadService: Service {
         let dataDirectory: String?
         /// 첫 shard 의 params. 없으면 아직 DB 가 생성되지 않은 것으로 본다.
         let firstShardParametersPath: String
-        let prefilterSourceFile: String
-        let prefilterOutputFile: String
+        let prefilter: PrefilterFiles
     }
 
     let configFile: URL
@@ -191,8 +189,7 @@ actor ReloadService: Service {
                 processConfigPath: root.appendingPathComponent("\(usecase.fileStem)-config.json").path,
                 dataDirectory: root.path,
                 firstShardParametersPath: root.appendingPathComponent(firstShardParameters).path,
-                prefilterSourceFile: root.appendingPathComponent("\(usecase.fileStem).txtpb").path,
-                prefilterOutputFile: root.appendingPathComponent("\(usecase.fileStem)-prefilter.json").path)
+                prefilter: PrefilterFiles(directory: root.path, fileStem: usecase.fileStem))
         }
         return UsecasePaths(
             processConfigPath: config
@@ -201,8 +198,7 @@ actor ReloadService: Service {
                 .path,
             dataDirectory: nil,
             firstShardParametersPath: firstShardParameters,
-            prefilterSourceFile: "\(usecase.fileStem).txtpb",
-            prefilterOutputFile: "\(usecase.fileStem)-prefilter.json")
+            prefilter: PrefilterFiles(directory: "", fileStem: usecase.fileStem))
     }
 
     private func performReload() async throws {
@@ -236,8 +232,6 @@ actor ReloadService: Service {
                 continue
             }
             let paths = usecasePaths(for: usecase, config: config)
-            let sourceFile = paths.prefilterSourceFile
-            let outputFile = paths.prefilterOutputFile
 
             // 생성은 process 에서 하고 reload 는 로드만 한다. 아직 DB 가 없을 때만 여기서 생성한다.
             let needsProcessing = !FileManager.default.fileExists(atPath: paths.firstShardParametersPath)
@@ -249,160 +243,18 @@ actor ReloadService: Service {
                 processDatabaseConfigPath: needsProcessing ? paths.processConfigPath : nil,
                 dataDirectory: paths.dataDirectory,
                 logger: logger)
+            if PrefilterFiles.isUsed(byUsecase: usecase.name) {
+                if let snapshot = try paths.prefilter.load() {
+                    prefilterSnapshots[usecase.name] = snapshot
+                    logger.info("Loaded URL prefilter \(paths.prefilter.metadataPath)")
+                } else {
+                    logger.warning("URL prefilter \(paths.prefilter.metadataPath) not found, run process to generate it")
+                }
+            }
             try await usecaseStore.set(name: usecase.name, usecase: loaded, versionCount: versionCount)
-
-            // Live Caller ID 처럼 입력이 .binpb 인 usecase 는 prefilter 원본(.txtpb)이 없으므로 건너뛴다.
-            guard FileManager.default.fileExists(atPath: sourceFile) else {
-                logger.warning("Skipped URL prefilter for \(usecase.name): \(sourceFile) not found")
-                continue
-            }
-
-            logger.info("Generating URL prefilter from \(sourceFile)")
-            let urls = try loadPrefilterURLs(from: sourceFile)
-            if !urls.isEmpty {
-                let filter = BloomFilter(items: urls)
-                let generatedAt = Date()
-                let version = try nextPrefilterVersion(
-                    in: URL(fileURLWithPath: outputFile).deletingLastPathComponent(),
-                    generatedAt: generatedAt)
-                let metadata = try savePrefilter(
-                    filter: filter,
-                    to: outputFile,
-                    version: version,
-                    generatedAt: generatedAt)
-                prefilterSnapshots[usecase.name] = .init(
-                    usecase: usecase.name,
-                    generatedAt: generatedAt,
-                    sourceURLCount: urls.count,
-                    sourceFile: sourceFile,
-                    outputFile: outputFile,
-                    version: metadata.version,
-                    size: metadata.size,
-                    sha256: metadata.sha256)
-                let datName = (outputFile as NSString).deletingPathExtension + ".dat"
-                logger.info("""
-                    Generated URL prefilters with \(urls.count) URLs from \(sourceFile), \
-                    saved Bloom metadata to \(outputFile), filter bytes to \(datName), version \(version)
-                    """)
-            } else {
-                logger.warning("Skipped Bloom filter generation because no URLs were found in \(sourceFile)")
-            }
         }
 
         await prefilterStore.setAll(prefilterSnapshots)
         logger.info("Reloading configuration completed.")
-    }
-
-    private func loadPrefilterURLs(from filePath: String) throws -> [String] {
-        // textproto 파일에서 `keyword: "..."` 라인만 추출하여 URL로 사용한다.
-        let url = URL(fileURLWithPath: filePath)
-        let content = try String(contentsOf: url, encoding: .utf8)
-
-        var urls: [String] = []
-        for rawLine in content.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.hasPrefix("keyword:") else { continue }
-
-            // keyword: "example.com" 형태에서 따옴표 안의 값만 추출
-            guard let firstQuoteIndex = line.firstIndex(of: "\""),
-                  let lastQuoteIndex = line.lastIndex(of: "\""),
-                  firstQuoteIndex < lastQuoteIndex
-            else {
-                continue
-            }
-
-            let valueStart = line.index(after: firstQuoteIndex)
-            let value = String(line[valueStart..<lastQuoteIndex])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !value.isEmpty {
-                urls.append(value)
-            }
-        }
-
-        return urls
-    }
-
-    private func savePrefilter(
-        filter: BloomFilter,
-        to filePath: String,
-        version: String,
-        generatedAt: Date
-    ) throws -> BloomFilterSplitMetadata {
-        let outputURL = URL(fileURLWithPath: filePath)
-        return try filter.writeSplit(to: outputURL, version: version, generatedAt: generatedAt)
-    }
-
-    private func nextPrefilterVersion(in directoryURL: URL, generatedAt: Date) throws -> String {
-        let calendar = Calendar(identifier: .gregorian)
-        let startOfDay = calendar.startOfDay(for: generatedAt)
-        guard
-            let nextDay = calendar.date(byAdding: .day, value: 1, to: startOfDay)
-        else {
-            return "bf-\(dayString(from: generatedAt))-1"
-        }
-
-        let versionPrefix = "bf-\(dayString(from: generatedAt))-"
-        let jsonFiles = try FileManager.default.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )
-        var todayCount = 0
-        var maxTodaySequence: Int?
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { [self] dec in
-            let container = try dec.singleValueContainer()
-            let value = try container.decode(String.self)
-            if let date = self.seoulDateFormatter().date(from: value) {
-                return date
-            }
-            if let date = ISO8601DateFormatter().date(from: value) {
-                return date
-            }
-            throw DecodingError.dataCorruptedError(
-                in: container,
-                debugDescription: "Invalid date format for generatedAt: \(value)")
-        }
-
-        for fileURL in jsonFiles where fileURL.pathExtension == "json" && fileURL.lastPathComponent.hasSuffix("-prefilter.json") {
-            guard let data = try? Data(contentsOf: fileURL) else { continue }
-            guard let metadata = try? decoder.decode(BloomFilterSplitMetadata.self, from: data) else { continue }
-            let createdAt = metadata.generatedAt
-            guard createdAt >= startOfDay && createdAt < nextDay else { continue }
-            todayCount += 1
-            if
-                let version = metadata.version,
-                version.hasPrefix(versionPrefix),
-                let sequence = Int(version.dropFirst(versionPrefix.count))
-            {
-                maxTodaySequence = max(maxTodaySequence ?? 0, sequence)
-            }
-        }
-        if let last = maxTodaySequence {
-            return "\(versionPrefix)\(last + 1)"
-        }
-        if todayCount > 0 {
-            // 기존 같은 날짜 파일은 있으나 version 필드가 없던 이전 포맷이면 개수 기준으로 이어간다.
-            return "\(versionPrefix)\(todayCount + 1)"
-        }
-        return "\(versionPrefix)1"
-    }
-
-    private func dayString(from date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
-    }
-
-    private func seoulDateFormatter() -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return formatter
     }
 }

@@ -17,3 +17,42 @@ The URL data record has the URL (excluding the scheme portion) as the key. For e
 Value | Description
 ----- | -----------
 1     | <Place holder>
+
+## Input file formats
+
+`inputDatabase` in `<fileStem>-config.json` accepts the protobuf formats (`.txtpb`, `.binpb`) and JSON (`.json`):
+
+```json
+{
+  "rows": [
+    { "keyword": "<URL, or base64 of the encrypted URL>", "value": "1" }
+  ]
+}
+```
+
+If the keywords in a JSON file are encrypted, set `decryptionKeyFile` to a key file. Relative paths are resolved like
+`inputDatabase`. With `decryptionKeyFile` every keyword must be encrypted, and without it every keyword must be plaintext;
+otherwise processing fails. The protobuf formats are always plaintext and can't be combined with `decryptionKeyFile`.
+
+```json
+{
+  "inputDatabase": "url-list.json",
+  "decryptionKeyFile": "key.json"
+}
+```
+
+```json
+{
+  "algorithm": "AES-256-CBC",
+  "padding": "PKCS7",
+  "key_hex": "<64 hex digits>",
+  "iv_hex": "<32 hex digits>"
+}
+```
+
+Keywords are decrypted in memory only; the plaintext is never written to disk. Duplicate keywords in a JSON file are
+skipped. If any row cannot be decrypted, processing fails and the previous database is kept.
+
+For usecases whose name ends in `.url.filtering`, processing also generates the Bloom filter
+(`<fileStem>-prefilter.json` and `.dat`) from the same input. The service keeps serving the previous database and Bloom
+filter until the next reload.

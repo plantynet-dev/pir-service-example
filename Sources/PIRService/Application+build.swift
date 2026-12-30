@@ -52,7 +52,7 @@ struct AppContext: IdentifiedRequestContext, AuthenticatedRequestContext, Platfo
     }
 }
 
-/// usecase 의 PIR DB 파일(`{fileStem}-<n>.bin`, `.params.txtpb`)을 다시 생성한다. 메모리에 로드하지는 않는다.
+/// usecase 의 PIR DB 파일(`{fileStem}-<n>.bin`, `.params.txtpb`)과 URL 필터이면 prefilter 를 다시 생성한다. 메모리에 로드하지는 않는다.
 func processDatabase(
     usecase: ServerConfiguration.Usecase,
     processDatabaseConfigPath: String,
@@ -72,7 +72,8 @@ func processDatabase(
         configFilePath: processDatabaseConfigPath,
         outputFileStem: usecase.fileStem,
         parallel: true,
-        relativePathBaseDirectory: pathResolutionBase)
+        relativePathBaseDirectory: pathResolutionBase,
+        prefilterFileStem: PrefilterFiles.isUsed(byUsecase: usecase.name) ? usecase.fileStem : nil)
 }
 
 /// - Parameters:

@@ -163,7 +163,7 @@ public final class BloomFilter: @unchecked Sendable, CustomStringConvertible, Co
     // MARK: - Initializers
 
     public init(
-        items: [String],
+        items: some Collection<String>,
         falsePositiveTolerance: Double = 0.001,
         murmurSeed: UInt32 = 0x9747b28c
     ) {
@@ -171,7 +171,7 @@ public final class BloomFilter: @unchecked Sendable, CustomStringConvertible, Co
             falsePositiveTolerance > 0.0 && falsePositiveTolerance < 1.0,
             "False positive tolerance must be between 0.0 and 1.0 (exclusive)"
         )
-        precondition(!items.isEmpty, "Items array must not be empty")
+        precondition(!items.isEmpty, "Items must not be empty")
 
         self.numberOfItems = items.count
         self.falsePositiveTolerance = falsePositiveTolerance

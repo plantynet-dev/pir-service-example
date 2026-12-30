@@ -125,6 +125,8 @@ enum InternalPIRProcessDatabase {
         var useMaxSerializedBucketSize: Bool?
         var symmetricPirArguments: SymmetricPirArguments?
         var trialsPerShard: Int?
+        /// 암호화된 `.json` 입력을 풀 키 파일. 평문 입력이면 필요 없다.
+        var decryptionKeyFile: String?
 
         func resolve<Scheme: HeScheme>(for database: [KeywordValuePair],
                                        scheme _: Scheme.Type) throws -> ResolvedArguments
@@ -272,7 +274,8 @@ enum InternalPIRProcessDatabase {
             keyCompression: arguments.keyCompression,
             useMaxSerializedBucketSize: arguments.useMaxSerializedBucketSize,
             symmetricPirArguments: symResolved,
-            trialsPerShard: arguments.trialsPerShard)
+            trialsPerShard: arguments.trialsPerShard,
+            decryptionKeyFile: arguments.decryptionKeyFile.map { r($0) })
     }
 
     /// `outputDatabase` / `outputPirParameters`에서 마지막 경로 조각의 `...-SHARD_ID...` 접두를 `fileStem`에 맞춥니다.
@@ -297,6 +300,7 @@ enum InternalPIRProcessDatabase {
     /// - Parameter outputFileStem: 지정 시 JSON의 출력 파일명 stem을 이 값으로 맞춥니다(예: `url-` → `{fileStem}-`).
     /// - Parameter relativePathBaseDirectory: JSON 안의 상대 경로를 이 디렉터리 기준으로 절대 경로로 만든다.
     ///   `nil`이면 설정 JSON 파일이 있는 디렉터리(`…/stem-config.json`의 부모)를 쓴다.
+    /// - Parameter prefilterFileStem: 지정 시 같은 입력으로 `{stem}-prefilter.json`/`.dat` 도 만들어 DB 와 함께 교체한다.
     ///
     /// 기존 산출물은 건드리지 않고 임시 디렉터리에 새 DB 를 만든 뒤, 검증이 끝나면 한꺼번에 교체한다.
     /// 생성/검증/교체 중 어디서 실패해도 기존 산출물은 그대로 남는다.
@@ -304,14 +308,15 @@ enum InternalPIRProcessDatabase {
         configFilePath: String,
         outputFileStem: String? = nil,
         parallel: Bool = true,
-        relativePathBaseDirectory: String? = nil
+        relativePathBaseDirectory: String? = nil,
+        prefilterFileStem: String? = nil
     ) async throws {
         do {
             let config = try resolvedArguments(
                 configFilePath: configFilePath,
                 outputFileStem: outputFileStem,
                 relativePathBaseDirectory: relativePathBaseDirectory)
-            let outputs = OutputFiles(config: config)
+            let outputs = OutputFiles(config: config, prefilterFileStem: prefilterFileStem)
             try outputs.recoverInterruptedSwap()
             try outputs.removeLeftoverStagingDirectories()
 
@@ -319,11 +324,24 @@ enum InternalPIRProcessDatabase {
             defer { try? FileManager.default.removeItem(atPath: stagingDirectory) }
 
             let stagedConfig = outputs.staged(config, in: stagingDirectory)
+            let database = try await KeywordDatabaseInput.load(
+                from: config.inputDatabase,
+                decryptionKeyFile: config.decryptionKeyFile,
+                logger: logger)
+            if let prefilter = outputs.stagedPrefilter(in: stagingDirectory) {
+                let generatedAt = Date()
+                let version = try outputs.nextPrefilterVersion(generatedAt: generatedAt)
+                try prefilter.write(database: database, version: version, generatedAt: generatedAt)
+                logger.info("Generated URL prefilter with \(database.count) URLs, version \(version)")
+            }
+
             let shardCount: Int
             if config.rlweParameters.supportsScalar(UInt32.self) {
-                shardCount = try await process(config: stagedConfig, scheme: Bfv<UInt32>.self, parallel: parallel)
+                shardCount = try await process(
+                    database: database, config: stagedConfig, scheme: Bfv<UInt32>.self, parallel: parallel)
             } else {
-                shardCount = try await process(config: stagedConfig, scheme: Bfv<UInt64>.self, parallel: parallel)
+                shardCount = try await process(
+                    database: database, config: stagedConfig, scheme: Bfv<UInt64>.self, parallel: parallel)
             }
             let moves = try outputs.validatedMoves(fromStagingDirectory: stagingDirectory, expectedShardCount: shardCount)
             try outputs.swap(in: moves)
@@ -341,13 +359,14 @@ enum InternalPIRProcessDatabase {
     static func recoverInterruptedOutputs(
         configFilePath: String,
         outputFileStem: String? = nil,
-        relativePathBaseDirectory: String? = nil) throws
+        relativePathBaseDirectory: String? = nil,
+        prefilterFileStem: String? = nil) throws
     {
         let config = try resolvedArguments(
             configFilePath: configFilePath,
             outputFileStem: outputFileStem,
             relativePathBaseDirectory: relativePathBaseDirectory)
-        try OutputFiles(config: config).recoverInterruptedSwap()
+        try OutputFiles(config: config, prefilterFileStem: prefilterFileStem).recoverInterruptedSwap()
     }
 
     private static func resolvedArguments(
@@ -372,7 +391,8 @@ enum InternalPIRProcessDatabase {
                 keyCompression: config.keyCompression,
                 useMaxSerializedBucketSize: config.useMaxSerializedBucketSize,
                 symmetricPirArguments: config.symmetricPirArguments,
-                trialsPerShard: config.trialsPerShard)
+                trialsPerShard: config.trialsPerShard,
+                decryptionKeyFile: config.decryptionKeyFile)
         }
         let pathBase: URL
         if let override = relativePathBaseDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -386,13 +406,11 @@ enum InternalPIRProcessDatabase {
     }
 
     private static func process<Scheme: HeScheme>(
+        database: [KeywordValuePair],
         config: Arguments,
         scheme: Scheme.Type,
         parallel: Bool) async throws -> Int
     {
-        let database: [KeywordValuePair] =
-            try Apple_SwiftHomomorphicEncryption_Pir_V1_KeywordDatabase(from: config.inputDatabase).native()
-
         let resolved = try config.resolve(for: database, scheme: scheme)
         logger.info("Processing database")
         let keywordConfig = try KeywordPirConfig(

@@ -54,7 +54,8 @@ enum KeywordDatabaseInput {
             let ivHex: String
         }
 
-        let key: SymmetricKey
+        /// Linux 의 swift-crypto 에서는 `SymmetricKey` 가 `Sendable` 이 아니라서 바이트로 보관한다.
+        let key: [UInt8]
         let iv: [UInt8]
 
         init(contentsOf url: URL) throws {
@@ -71,7 +72,7 @@ enum KeywordDatabaseInput {
             guard let iv = [UInt8](hexEncoded: file.ivHex), iv.count == 16 else {
                 throw InputError.unsupportedKeyFile("iv_hex must be 16 bytes in hex")
             }
-            self.key = SymmetricKey(data: key)
+            self.key = key
             self.iv = iv
         }
 
@@ -80,7 +81,7 @@ enum KeywordDatabaseInput {
             // swift-crypto 의 CBC 구현은 블록 길이가 맞지 않으면 trap 하므로 미리 검사한다.
             guard let ciphertext = KeywordDatabaseInput.ciphertext(base64),
                   let iv = try? AES._CBC.IV(ivBytes: iv),
-                  let plaintext = try? AES._CBC.decrypt(ciphertext, using: key, iv: iv)
+                  let plaintext = try? AES._CBC.decrypt(ciphertext, using: SymmetricKey(data: key), iv: iv)
             else {
                 return nil
             }

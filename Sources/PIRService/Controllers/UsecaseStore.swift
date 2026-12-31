@@ -18,6 +18,13 @@ import PrivateInformationRetrieval
 actor UsecaseStore {
     typealias ConfigId = [UInt8]
 
+    struct Update: Sendable {
+        let name: String
+        /// `nil` 이면 모든 버전을 내린다.
+        let usecase: Usecase?
+        let versionCount: Int
+    }
+
     struct VersionedUsecases {
         /// Mapping from Configuration ID to usecase.
         var usecases: [ConfigId: Usecase]
@@ -80,13 +87,22 @@ actor UsecaseStore {
     }
 
     func set(name: String, usecase: Usecase?, versionCount: Int = 2) throws {
-        if let usecase {
-            try store[name, default: .init(versionCount: versionCount)].add(
-                usecase: usecase,
-                versionCount: versionCount)
-        } else {
-            store[name] = nil
+        try apply([Update(name: name, usecase: usecase, versionCount: versionCount)])
+    }
+
+    /// 여러 usecase 를 한꺼번에 교체한다. 하나라도 실패하면 아무것도 바꾸지 않는다.
+    func apply(_ updates: [Update]) throws {
+        var updated = store
+        for update in updates {
+            if let usecase = update.usecase {
+                try updated[update.name, default: .init(versionCount: update.versionCount)].add(
+                    usecase: usecase,
+                    versionCount: update.versionCount)
+            } else {
+                updated[update.name] = nil
+            }
         }
+        store = updated
     }
 
     func get(name: String, configId: ConfigId) -> Usecase? {

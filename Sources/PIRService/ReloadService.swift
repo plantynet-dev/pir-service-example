@@ -222,13 +222,15 @@ actor ReloadService: Service {
         }
         await privacyPassState.userAuthenticator.update(allowList: allowedUsers)
 
+        // 모든 usecase 를 읽는 데 성공한 뒤에만 교체한다. 중간에 실패하면 PIR DB 와 prefilter 모두 이전 버전으로 남는다.
+        var usecaseUpdates: [UsecaseStore.Update] = []
         var prefilterSnapshots: [String: PrefilterStore.Snapshot] = [:]
         for usecase in config.usecases {
             // default to two versions
             let versionCount = usecase.versionCount ?? 2
             if versionCount == 0 {
                 // special case, remove all versions
-                try await usecaseStore.set(name: usecase.name, usecase: nil, versionCount: versionCount)
+                usecaseUpdates.append(.init(name: usecase.name, usecase: nil, versionCount: versionCount))
                 continue
             }
             let paths = usecasePaths(for: usecase, config: config)
@@ -251,9 +253,10 @@ actor ReloadService: Service {
                     logger.warning("URL prefilter \(paths.prefilter.metadataPath) not found, run process to generate it")
                 }
             }
-            try await usecaseStore.set(name: usecase.name, usecase: loaded, versionCount: versionCount)
+            usecaseUpdates.append(.init(name: usecase.name, usecase: loaded, versionCount: versionCount))
         }
 
+        try await usecaseStore.apply(usecaseUpdates)
         await prefilterStore.setAll(prefilterSnapshots)
         logger.info("Reloading configuration completed.")
     }

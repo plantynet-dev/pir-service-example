@@ -200,6 +200,30 @@ struct ProcessDatabaseInputTests {
     }
 
     @Test
+    func failedReloadKeepsDatabaseAndPrefilterInSync() async throws {
+        let fixture = try Fixture(input: "list.json", keyFile: nil)
+        try fixture.writeRows(["old.com"])
+        try await fixture.service.reloadConfiguration()
+        let old = try #require(await fixture.servedPrefilterData())
+
+        try fixture.writeRows(["new.com", "new2.com"])
+        try await fixture.service.processDatabases()
+
+        // 뒤에 오는 usecase 를 읽지 못하면 앞의 usecase 도 바뀌지 않아야 한다.
+        try fixture.write("not a params file", to: "broken-0.params.txtpb")
+        try """
+            {"dataPath":"data","users":[],"usecases":[{"fileStem":"list","name":"\(fixture.usecaseName)"},
+             {"fileStem":"broken","name":"com.example.broken"}]}
+            """.write(
+            to: fixture.root.appendingPathComponent("service-config.json"), atomically: true, encoding: .utf8)
+        await #expect(throws: (any Error).self) {
+            try await fixture.service.reloadConfiguration()
+        }
+        #expect(await fixture.servedPrefilterData() == old)
+        #expect(try await fixture.query(["old.com", "new.com"]) == ["1", nil])
+    }
+
+    @Test
     func invalidInputKeepsPreviousOutputs() async throws {
         typealias InputError = KeywordDatabaseInput.InputError
         let fixture = try Fixture(input: "list.json")

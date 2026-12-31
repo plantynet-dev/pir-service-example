@@ -51,7 +51,8 @@ otherwise processing fails. The protobuf formats are always plaintext and can't 
 ```
 
 Keywords are decrypted in memory only; the plaintext is never written to disk. Duplicate keywords in a JSON file are
-skipped. If any row cannot be decrypted, processing fails and the previous database is kept.
+skipped. If any row is invalid or cannot be decrypted, processing fails and the previous
+database is kept. The error lists the invalid rows (up to 20) with their row number and the keyword as written in the file.
 
 For usecases whose name ends in `.url.filtering`, processing also generates the Bloom filter
 (`<fileStem>-prefilter.json` and `.dat`) from the same input. The service keeps serving the previous database and Bloom

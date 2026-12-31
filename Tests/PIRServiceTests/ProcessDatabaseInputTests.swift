@@ -143,6 +143,19 @@ struct ProcessDatabaseInputTests {
     }
 
     @Test
+    func keepsKeywordsDifferingOnlyInUnicodeNormalization() async throws {
+        let fixture = try Fixture(input: "list.json", keyFile: nil)
+        let composed = "a.com/\u{AC00}"
+        let decomposed = "a.com/\u{1100}\u{1161}"
+        try fixture.writeRows([decomposed, composed, composed])
+        try await fixture.service.reloadConfiguration()
+        #expect(try await fixture.query([composed, decomposed]) == ["1", "1"])
+        let filter = try fixture.prefilterOnDisk()
+        #expect(filter.contains(composed))
+        #expect(filter.contains(decomposed))
+    }
+
+    @Test
     func textProtoPrefilterMatchesDatabase() async throws {
         let fixture = try Fixture(input: "list.txtpb", keyFile: nil)
         // 이스케이프한 항목과 한 줄로 쓴 항목도 prefilter 에 DB 와 같은 값으로 들어가야 한다.
@@ -200,11 +213,15 @@ struct ProcessDatabaseInputTests {
             await #expect(throws: expected) { try await fixture.service.processDatabases() }
             #expect(try fixture.outputs() == previous)
         }
-        let reason = "cannot be decrypted or empty"
+        func rows(_ rows: (Int, String?, String)...) -> InputError {
+            .invalidRows(count: rows.count, rows: rows.map { .init(number: $0.0, keyword: $0.1, reason: $0.2) })
+        }
 
         // 손상된 행, 평문이 섞인 행
         try fixture.writeRows(valid + ["9ZmF0b2Jhc2U2NGNoYXJz", "plain.com"])
-        try await expectFailure(.invalidRows(reason: reason, count: 2, firstRows: [3, 4]))
+        try await expectFailure(rows(
+            (3, "9ZmF0b2Jhc2U2NGNoYXJz", "keyword is not encrypted"),
+            (4, "plain.com", "keyword is not encrypted")))
         try fixture.writeRows([])
         try await expectFailure(.empty)
 
@@ -217,7 +234,9 @@ struct ProcessDatabaseInputTests {
         // 다른 키
         try fixture.writeRows(valid)
         try fixture.writeKey(keyHex: String(repeating: "ab", count: 32))
-        try await expectFailure(.invalidRows(reason: reason, count: 2, firstRows: [1, 2]))
+        try await expectFailure(rows(
+            (1, valid[0], "keyword cannot be decrypted"),
+            (2, valid[1], "keyword cannot be decrypted")))
         try fixture.writeKey(keyHex: "abcd")
         try await expectFailure(.unsupportedKeyFile("key_hex must be 32 bytes in hex"))
         try fixture.writeKey(algorithm: "AES-128-CBC")
@@ -227,12 +246,82 @@ struct ProcessDatabaseInputTests {
     @Test
     func encryptedInputRequiresKeyFile() async throws {
         let fixture = try Fixture(input: "list.json", keyFile: nil)
-        for rows in try [[Self.encrypt("a.com")], ["plain.com", Self.encrypt("a.com")]] {
-            try fixture.writeRows(rows)
-            await #expect(throws: KeywordDatabaseInput.InputError.missingDecryptionKeyFile) {
-                try await fixture.service.processDatabases()
-            }
+        let encrypted = try Self.encrypt("a.com")
+        try fixture.writeRows([encrypted])
+        await #expect(throws: KeywordDatabaseInput.InputError.missingDecryptionKeyFile) {
+            try await fixture.service.processDatabases()
         }
+        try fixture.writeRows(["plain.com", encrypted])
+        await #expect(throws: KeywordDatabaseInput.InputError.invalidRows(count: 1, rows: [
+            .init(number: 2, keyword: encrypted, reason: "keyword looks encrypted but 'decryptionKeyFile' is not set"),
+        ])) {
+            try await fixture.service.processDatabases()
+        }
+    }
+
+    @Test
+    func reportsEveryInvalidRowWithKeyword() async throws {
+        let fixture = try Fixture(input: "list.json", keyFile: nil)
+        try fixture.write(#"""
+            {"rows": [
+              {"keyword": "a.com", "value": "1"},
+              {"keyword": " ", "value": "1"},
+              {"value": "1"},
+              {"keyword": null},
+              {"keyword": 12345},
+              {"keyword": ["x"]},
+              {"keyword": "number.com", "value": 1},
+              {"keyword": "bool.com", "value": true},
+              {"keyword": "object.com", "value": {"block": "1"}},
+              "text.com",
+              {"keyword": "novalue.com"}
+            ]}
+            """#, to: "list.json")
+        let error = await #expect(throws: KeywordDatabaseInput.InputError.self) {
+            try await fixture.service.processDatabases()
+        }
+        #expect(error?.localizedDescription == "9 row(s) in the input database are invalid: "
+            + #"row 2 " ": keyword is empty; row 3: keyword is missing; row 4: keyword is null; "#
+            + "row 5: keyword must be a string, found 12345; row 6: keyword must be a string, found an array; "
+            + #"row 7 "number.com": value must be a string, found 1; "#
+            + #"row 8 "bool.com": value must be a string, found true; "#
+            + #"row 9 "object.com": value must be a string, found an object; row 10: row is not an object"#)
+        #expect(error.map { "\($0)" } == error?.localizedDescription)
+
+        // 많으면 앞의 일부만 알린다.
+        try fixture.writeRows(["a.com"] + Array(repeating: "", count: 25))
+        let many = await #expect(throws: KeywordDatabaseInput.InputError.self) {
+            try await fixture.service.processDatabases()
+        }
+        #expect(many?.localizedDescription.hasSuffix("; and 5 more") == true)
+    }
+
+    @Test
+    func reportsTooLongValue() async throws {
+        let fixture = try Fixture(input: "list.json")
+        let keyword = try Self.encrypt("secret.com")
+        func write(valueSize: Int) throws {
+            let value = String(repeating: "x", count: valueSize)
+            try fixture.write(#"{"rows":[{"keyword":"\#(keyword)","value":"\#(value)"}]}"#, to: "list.json")
+        }
+        try write(valueSize: 70000)
+        let error = await #expect(throws: KeywordDatabaseInput.InputError.self) {
+            try await fixture.service.processDatabases()
+        }
+        guard case let .invalidRows(1, rows) = error, let reason = rows.first?.reason,
+              let maximum = reason.split(separator: " ").last.flatMap({ Int($0) })
+        else {
+            Issue.record("unexpected error: \(String(describing: error))")
+            return
+        }
+        #expect(rows.first?.keyword == keyword)
+        #expect(reason == "value is 70000 bytes, maximum is \(maximum)")
+
+        // 라이브러리의 한도와 정확히 같아야 한다.
+        try write(valueSize: maximum + 1)
+        await #expect(throws: KeywordDatabaseInput.InputError.self) { try await fixture.service.processDatabases() }
+        try write(valueSize: maximum)
+        try await fixture.service.processDatabases()
     }
 
     @Test

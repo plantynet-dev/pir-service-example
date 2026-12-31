@@ -13,14 +13,39 @@ import PrivateInformationRetrievalProtobuf
 ///
 /// `decryptionKeyFile` 이 있으면 keyword 는 모두 base64(AES-256-CBC 암호문)여야 하고 메모리에서만 복호화한다.
 /// 없으면 모두 평문이어야 한다. 설정과 내용이 다르면 실패한다.
-/// 오류와 로그에는 keyword 나 키 값을 남기지 않고 행 번호만 남긴다.
+/// 잘못된 행은 행 번호(1부터)와 파일에 적힌 keyword 를 오류로 알린다. 복호화한 평문이나 키 값은 남기지 않는다.
 enum KeywordDatabaseInput {
-    enum InputError: Error, LocalizedError, Equatable {
+    /// 오류로 알릴 행. `keyword` 는 파일에 적힌 그대로이며(암호화된 목록이면 암호문) 읽을 수 없으면 `nil`.
+    struct InvalidRow: Equatable, Sendable, CustomStringConvertible {
+        private static let maxKeywordLength = 200
+
+        let number: Int
+        let keyword: String?
+        let reason: String
+
+        var description: String {
+            guard let keyword else {
+                return "row \(number): \(reason)"
+            }
+            let shown = keyword.prefix(Self.maxKeywordLength)
+            let suffix = shown.endIndex == keyword.endIndex ? "" : "…"
+            return "row \(number) \(String(shown).debugDescription)\(suffix): \(reason)"
+        }
+    }
+
+    enum InputError: Error, LocalizedError, Equatable, CustomStringConvertible {
+        static let maxReportedRows = 20
+
         case empty
         case missingDecryptionKeyFile
         case unexpectedPlaintext
         case unsupportedKeyFile(String)
-        case invalidRows(reason: String, count: Int, firstRows: [Int])
+        /// `rows` 는 앞에서부터 `maxReportedRows` 개까지만 담는다.
+        case invalidRows(count: Int, rows: [InvalidRow])
+
+        var description: String {
+            errorDescription ?? "Invalid input database"
+        }
 
         var errorDescription: String? {
             switch self {
@@ -32,8 +57,10 @@ enum KeywordDatabaseInput {
                 "'decryptionKeyFile' is set in the process configuration but the input database is not encrypted"
             case let .unsupportedKeyFile(reason):
                 "Invalid decryption key file: \(reason)"
-            case let .invalidRows(reason, count, firstRows):
-                "\(count) row(s) in the input database are invalid (\(reason)), first rows: \(firstRows)"
+            case let .invalidRows(count, rows):
+                "\(count) row(s) in the input database are invalid: "
+                    + rows.map(\.description).joined(separator: "; ")
+                    + (count > rows.count ? "; and \(count - rows.count) more" : "")
             }
         }
     }
@@ -90,21 +117,87 @@ enum KeywordDatabaseInput {
     }
 
     private struct JSONDatabase: Decodable {
-        struct Row: Decodable, Sendable {
-            let keyword: String
-            let value: String?
+        /// 형식이 틀린 행에서 멈추지 않고 잘못된 행을 모두 모으려고 디코딩 오류를 값으로 담는다.
+        enum Row: Decodable, Sendable {
+            enum CodingKeys: String, CodingKey {
+                case keyword
+                case value
+            }
+
+            case valid(keyword: String, value: String?)
+            case invalid(keyword: String?, reason: String)
+
+            init(from decoder: any Decoder) throws {
+                guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
+                    self = .invalid(keyword: nil, reason: "row is not an object")
+                    return
+                }
+                guard let keyword = try? container.decode(String.self, forKey: .keyword) else {
+                    self = .invalid(keyword: nil, reason: Self.problem(with: .keyword, in: container))
+                    return
+                }
+                do {
+                    self = try .valid(
+                        keyword: keyword,
+                        value: container.decodeIfPresent(String.self, forKey: .value))
+                } catch {
+                    self = .invalid(keyword: keyword, reason: Self.problem(with: .value, in: container))
+                }
+            }
+
+            private static func problem(
+                with key: CodingKeys,
+                in container: KeyedDecodingContainer<CodingKeys>) -> String
+            {
+                let name = key.rawValue
+                guard container.contains(key) else {
+                    return "\(name) is missing"
+                }
+                if (try? container.decodeNil(forKey: key)) == true {
+                    return "\(name) is null"
+                }
+                if let bool = try? container.decode(Bool.self, forKey: key) {
+                    return "\(name) must be a string, found \(bool)"
+                }
+                if let number = try? container.decode(Decimal.self, forKey: key) {
+                    return "\(name) must be a string, found \(number)"
+                }
+                if (try? container.nestedUnkeyedContainer(forKey: key)) != nil {
+                    return "\(name) must be a string, found an array"
+                }
+                if (try? container.nestedContainer(keyedBy: CodingKeys.self, forKey: key)) != nil {
+                    return "\(name) must be a string, found an object"
+                }
+                return "\(name) is not a valid string"
+            }
         }
 
         let rows: [Row]
     }
 
+    /// 버킷 하나에 항목 하나만 넣어도 들어가는 value 의 최대 바이트 수. `HashBucket` 직렬화 형식을 따른다.
+    ///
+    /// 넘으면 라이브러리가 복호화한 keyword 를 바이트로 오류에 남기므로 목록을 읽을 때 먼저 걸러낸다.
+    static func maxValueSize(maxSerializedBucketSize: Int) -> Int {
+        let slotCount = MemoryLayout<UInt8>.size
+        let keywordHash = MemoryLayout<UInt64>.size
+        let valueSize = MemoryLayout<UInt16>.size
+        return maxSerializedBucketSize - slotCount - keywordHash - valueSize
+    }
+
+    /// - Parameter maxValueSize: `.json` 의 value 최대 바이트 수.
     static func load(
         from path: String,
         decryptionKeyFile: String?,
+        maxValueSize: Int,
         logger: Logger) async throws -> [KeywordValuePair]
     {
         let database: [KeywordValuePair] = if path.lowercased().hasSuffix(".json") {
-            try await loadJSON(from: path, decryptionKeyFile: decryptionKeyFile, logger: logger)
+            try await loadJSON(
+                from: path,
+                decryptionKeyFile: decryptionKeyFile,
+                maxValueSize: maxValueSize,
+                logger: logger)
         } else if decryptionKeyFile != nil {
             throw InputError.unexpectedPlaintext
         } else {
@@ -119,59 +212,116 @@ enum KeywordDatabaseInput {
     private static func loadJSON(
         from path: String,
         decryptionKeyFile: String?,
+        maxValueSize: Int,
         logger: Logger) async throws -> [KeywordValuePair]
     {
         let rows = try JSONDecoder().decode(
             JSONDatabase.self,
             from: Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)).rows
 
-        // URL 에는 base64 에 없는 '.' 이 있고 전화번호는 암호문 길이가 될 수 없어 평문과 암호문을 구분할 수 있다.
-        // 일부 행만 암호문이 아니면 아래 복호화에서 행 번호와 함께 실패한다.
         guard !rows.isEmpty else {
             throw InputError.empty
         }
-        let hasCiphertext = rows.contains { ciphertext($0.keyword) != nil }
+        // URL 에는 base64 에 없는 '.' 이 있고 전화번호는 암호문 길이가 될 수 없어 평문과 암호문을 구분할 수 있다.
+        // 키 설정과 목록 전체가 어긋나면 그 사실만, 일부 행만 어긋나면 아래에서 그 행들을 알린다.
         let key: DecryptionKey?
         if let decryptionKeyFile {
-            guard hasCiphertext else {
+            guard rows.contains(where: isCiphertext) else {
                 throw InputError.unexpectedPlaintext
             }
             key = try DecryptionKey(contentsOf: URL(fileURLWithPath: decryptionKeyFile))
             logger.info("Decrypting \(rows.count) keywords in memory")
         } else {
-            guard !hasCiphertext else {
+            guard !rows.allSatisfy(isCiphertext) else {
                 throw InputError.missingDecryptionKeyFile
             }
             key = nil
         }
 
-        let keywords = try await plaintextKeywords(rows: rows, key: key)
-        var seen = Set<String>(minimumCapacity: rows.count)
+        let keywords = try await plaintextKeywords(rows: rows, key: key, maxValueSize: maxValueSize)
+        // String 은 유니코드 정규화 형식(NFC, NFD)만 다른 값을 같다고 보므로 바이트로 비교한다.
+        var seen = Set<[UInt8]>(minimumCapacity: rows.count)
         var database: [KeywordValuePair] = []
         database.reserveCapacity(rows.count)
-        for (row, keyword) in zip(rows, keywords) where seen.insert(keyword).inserted {
-            database.append(KeywordValuePair(keyword: Array(keyword.utf8), value: Array((row.value ?? "1").utf8)))
+        for (row, plaintext) in zip(rows, keywords) {
+            let keyword = Array(plaintext.utf8)
+            guard case let .valid(_, value) = row, seen.insert(keyword).inserted else { continue }
+            database.append(KeywordValuePair(keyword: keyword, value: Array((value ?? "1").utf8)))
         }
         logger.info("Loaded \(database.count) keywords, skipped \(rows.count - database.count) duplicates")
         return database
     }
 
+    private static func isCiphertext(_ row: JSONDatabase.Row) -> Bool {
+        guard case let .valid(keyword, _) = row else { return false }
+        return ciphertext(keyword) != nil
+    }
+
+    /// 평문 keyword. 잘못된 행이면 `nil`.
+    private static func plaintextKeyword(
+        of row: JSONDatabase.Row,
+        key: DecryptionKey?,
+        maxValueSize: Int) -> String?
+    {
+        guard case let .valid(source, value) = row, (value?.utf8.count ?? 0) <= maxValueSize else { return nil }
+        let plaintext: String?
+        if let key {
+            plaintext = key.decrypt(source)
+        } else {
+            plaintext = ciphertext(source) == nil ? source : nil
+        }
+        guard let keyword = plaintext?.trimmingCharacters(in: .whitespacesAndNewlines), !keyword.isEmpty else {
+            return nil
+        }
+        return keyword
+    }
+
+    /// `plaintextKeyword(of:key:maxValueSize:)` 가 `nil` 인 행의 설명.
+    private static func invalidRow(
+        _ row: JSONDatabase.Row,
+        number: Int,
+        key: DecryptionKey?,
+        maxValueSize: Int) -> InvalidRow
+    {
+        switch row {
+        case let .invalid(keyword, reason):
+            return InvalidRow(number: number, keyword: keyword, reason: reason)
+        case let .valid(source, value):
+            let reason = if let value, value.utf8.count > maxValueSize {
+                "value is \(value.utf8.count) bytes, maximum is \(maxValueSize)"
+            } else if source.allSatisfy(\.isWhitespace) {
+                "keyword is empty"
+            } else if let key {
+                if ciphertext(source) == nil {
+                    "keyword is not encrypted"
+                } else if key.decrypt(source) == nil {
+                    "keyword cannot be decrypted"
+                } else {
+                    "decrypted keyword is empty"
+                }
+            } else {
+                "keyword looks encrypted but 'decryptionKeyFile' is not set"
+            }
+            return InvalidRow(number: number, keyword: source, reason: reason)
+        }
+    }
+
     /// 행 순서대로 평문 keyword 를 돌려준다. 하나라도 잘못된 행이 있으면 실패한다.
-    private static func plaintextKeywords(rows: [JSONDatabase.Row], key: DecryptionKey?) async throws -> [String] {
+    private static func plaintextKeywords(
+        rows: [JSONDatabase.Row],
+        key: DecryptionKey?,
+        maxValueSize: Int) async throws -> [String]
+    {
         let chunkSize = 50000
-        let chunks = try await withThrowingTaskGroup(of: (Int, [String?]).self) { group in
+        let chunks = await withTaskGroup(of: (Int, [String?]).self) { group in
             for start in stride(from: 0, to: rows.count, by: chunkSize) {
                 group.addTask {
                     let chunk = rows[start..<min(start + chunkSize, rows.count)]
-                    return (start, chunk.map { row in
-                        let keyword = (key.map { $0.decrypt(row.keyword) } ?? row.keyword)?
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        return keyword?.isEmpty == false ? keyword : nil
-                    })
+                    return (start, chunk.map { plaintextKeyword(of: $0, key: key, maxValueSize: maxValueSize) })
                 }
             }
             var chunks: [Int: [String?]] = [:]
-            for try await (start, keywords) in group {
+            for await (start, keywords) in group {
                 chunks[start] = keywords
             }
             return chunks
@@ -180,24 +330,23 @@ enum KeywordDatabaseInput {
         var keywords: [String] = []
         keywords.reserveCapacity(rows.count)
         var invalidCount = 0
-        var firstInvalidRows: [Int] = []
+        var invalidRows: [InvalidRow] = []
         for start in stride(from: 0, to: rows.count, by: chunkSize) {
             for (offset, keyword) in (chunks[start] ?? []).enumerated() {
                 if let keyword {
                     keywords.append(keyword)
                 } else {
                     invalidCount += 1
-                    if firstInvalidRows.count < 10 {
-                        firstInvalidRows.append(start + offset + 1)
+                    if invalidRows.count < InputError.maxReportedRows {
+                        let index = start + offset
+                        invalidRows.append(invalidRow(
+                            rows[index], number: index + 1, key: key, maxValueSize: maxValueSize))
                     }
                 }
             }
         }
         guard invalidCount == 0 else {
-            throw InputError.invalidRows(
-                reason: key == nil ? "empty keyword" : "cannot be decrypted or empty",
-                count: invalidCount,
-                firstRows: firstInvalidRows)
+            throw InputError.invalidRows(count: invalidCount, rows: invalidRows)
         }
         return keywords
     }

@@ -138,13 +138,8 @@ enum InternalPIRProcessDatabase {
                 bucketCount: nil,
                 slotCount: nil)
 
-            // HashBucket.serializedSize 는 패키지 내부 접근자라 여기서 쓸 수 없으므로,
-            // 원본 구현과 비슷한 크기 수준으로만 근사합니다.
-            let bytesPerPlaintext = try EncryptionParameters<Scheme>(from: rlweParameters).bytesPerPlaintext
-            let defaultMaxSize = bytesPerPlaintext / 2
-            let maxSerializedBucketSize = try cuckooTableArguments.maxSerializedBucketSize ?? defaultMaxSize
-
-            let cuckooTableConfig = try cuckooTableArguments.resolve(maxSerializedBucketSize: maxSerializedBucketSize)
+            let cuckooTableConfig = try cuckooTableArguments.resolve(
+                maxSerializedBucketSize: maxSerializedBucketSize(scheme: Scheme.self))
 
             return try ResolvedArguments(
                 inputDatabase: inputDatabase,
@@ -160,6 +155,15 @@ enum InternalPIRProcessDatabase {
                 useMaxSerializedBucketSize: useMaxSerializedBucketSize ?? false,
                 symmetricPirConfig: symmetricPirArguments?.resolve(),
                 trialsPerShard: trialsPerShard ?? 1)
+        }
+
+        func maxSerializedBucketSize<Scheme: HeScheme>(scheme _: Scheme.Type) throws -> Int {
+            if let size = cuckooTableArguments?.maxSerializedBucketSize {
+                return size
+            }
+            // HashBucket.serializedSize 는 패키지 내부 접근자라 여기서 쓸 수 없으므로,
+            // 원본 구현과 비슷한 크기 수준으로만 근사합니다.
+            return try EncryptionParameters<Scheme>(from: rlweParameters).bytesPerPlaintext / 2
         }
 
         struct ValidationError: Error {
@@ -327,6 +331,8 @@ enum InternalPIRProcessDatabase {
             let database = try await KeywordDatabaseInput.load(
                 from: config.inputDatabase,
                 decryptionKeyFile: config.decryptionKeyFile,
+                maxValueSize: KeywordDatabaseInput.maxValueSize(
+                    maxSerializedBucketSize: config.maxSerializedBucketSize(scheme: Bfv<UInt64>.self)),
                 logger: logger)
             if let prefilter = outputs.stagedPrefilter(in: stagingDirectory) {
                 let generatedAt = Date()
